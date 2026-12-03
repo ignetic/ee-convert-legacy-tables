@@ -16,6 +16,7 @@ class Convert_legacy_tables_upd {
 	
 	public $version = CONVERT_LEGACY_TABLES_VERSION;
 	public $class_name = CONVERT_LEGACY_TABLES_CLASS_NAME; 
+	public $module_name; 
 
 	
 	/**
