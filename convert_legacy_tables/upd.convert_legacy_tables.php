@@ -44,13 +44,9 @@ class Convert_legacy_tables_upd {
 		);
 		
 		ee()->db->insert('modules', $mod_data);
-		
-		// ee()->load->dbforge();
-		/**
-		 * In order to setup your custom tables, uncomment the line above, and 
-		 * start adding them below!
-		 */
-		
+
+		$this->ensure_tables();
+
 		return TRUE;
 	}
 
@@ -80,11 +76,18 @@ class Convert_legacy_tables_upd {
 		
 		ee()->db->where('module_name', $this->module_name)
 					 ->delete('modules');
-		
-		// ee()->load->dbforge();
-		// Delete your custom tables & any ACT rows 
-		// you have in the actions table
-		
+
+		// Registries are dropped only when empty: the backups registry holds what
+		// a restore needs, and the views registry lets views be rebuilt later.
+		ee()->load->dbforge();
+		foreach (array('convert_legacy_tables_backups', 'convert_legacy_tables_views') as $table)
+		{
+			if (ee()->db->table_exists($table) && ee()->db->count_all($table) == 0)
+			{
+				ee()->dbforge->drop_table($table);
+			}
+		}
+
 		return TRUE;
 	}
 	
@@ -97,8 +100,17 @@ class Convert_legacy_tables_upd {
 	 */	
 	public function update($current = '')
 	{
-		// If you have updates, drop 'em in here.
+		if (version_compare($current, '1.2.0', '<'))
+		{
+			$this->ensure_tables();
+		}
 		return TRUE;
+	}
+
+	private function ensure_tables()
+	{
+		Clt_ee::converter()->ensureRegistry();
+		Clt_ee::views()->ensureRegistry();
 	}
 	
 }

@@ -1,44 +1,122 @@
 Convert Legacy Tables
-========================
+=====================
 
-Convert ExpressionEngine legacy tables to EE4+ table structure. Tested up to EE7.
+Move ExpressionEngine field data between **legacy storage** (one set of columns in the shared
+`exp_channel_data`, `exp_category_field_data` or `exp_member_data` table, as in EE3) and **per-field
+tables** (`exp_channel_data_field_N`, as EE4+ creates them), in either direction. Tested with EE 7.5 on
+MariaDB 10.11.
 
-This tool enables you to convert data from legacy EE3 single table structure to the newer EE4 - EE7 separate tables.
+Works for:
 
-This effectively separates the table data (channel_data) into the newer, separate field tables structure that is used in EE4+.
+- Channel fields (`exp_channel_data`)
+- Category fields (`exp_category_field_data`)
+- Member fields (`exp_member_data`)
 
+Also included: **reporting views** (one row per entry, every field a named column, whatever its storage)
+and a **table engine tool** (MyISAM ⇄ InnoDB).
 
-#### Converting back to legacy data: ####
+## Why move a field
 
-You may also convert data back to the legacy table. This may also solve a situation where you may have too many table joins. 
-Converting some of the fields back to lagacy format may solve this issue:
+- **Into legacy storage:** one row per entry holds every field, so plain SQL against a channel is simple.
+  Older EE versions also hit MySQL's 61-table join limit with many per-field tables. That was fixed in EE 6.0.1
+  ([#708](https://github.com/ExpressionEngine/ExpressionEngine/issues/708)).
+  For reporting only, a **reporting view** gives you the same one-row-per-entry shape without moving anything.
+- **Into its own table:** the shared table stays narrow. Legacy storage can hit InnoDB's row size limit
+  ([MariaDB: row size too large](https://mariadb.com/kb/en/troubleshooting-row-size-too-large-errors-with-innodb/)).
 
-```General error: 1116 Too many tables; MySQL can only use 61 tables in a join```
+## How a conversion works
 
-Note: too many joins is fixed in EE 6.0.1. See:
-https://github.com/ExpressionEngine/ExpressionEngine/issues/708
+Every field goes through these steps:
 
+1. **Dry run first.** For each field it shows row counts, the exact column definitions, warnings (stray data,
+   rows with no format, orphans) and the steps it will take. Fields that can't be moved safely are refused
+   with a reason:
+   - fields used in Fluid
+   - more than one row per entry
+   - leftover columns that still hold data
+   - orphaned rows with no backup kept
+2. **Column definitions are copied exactly** from the real column: `DECIMAL(12,4)`, `UNSIGNED`, `BIGINT(10)`,
+   `VARCHAR(n)`, collation, NULL and default all carry over. Values are never rounded or cut short.
+3. **Copy, then verify every value** (NULL-safe, value by value). If anything differs, the copy is undone
+   and nothing is dropped.
+4. **Switch the storage flag**, keeping EE's `legacy_<table>` config in step, and clear caches.
+   - Rows saved to the old location during the switch are copied across in a catch-up pass.
+   - EE 6.4+ ignores legacy columns while `legacy_channel_data` is `n`, so the add-on sets it to `y` before
+     the first legacy field appears, and back to `n` when the last one goes.
+5. **Back up** the storage that is about to be removed (optional, on by default), then remove it with
+   **one ALTER per field**.
+   - Moving to legacy *renames* the field table to `clt_YYYYmmdd_HHiiss_exp_channel_data_field_N`. This is
+     instant and copies nothing.
+   - Moving to a table copies the removed legacy columns into a `clt_…` table.
+6. **Rebuild registered reporting views**, because a view that names a dropped column stops working.
 
-In the case where you may be converting back to legacy tables, you may experience an error with the inserted row size being to large.
-Refer to: https://mariadb.com/kb/en/troubleshooting-row-size-too-large-errors-with-innodb/ to troubleshoot this issue.
+Backups are listed under **Backups**, with Restore and Drop for each.
+- Restore puts the data back as it was when the backup was taken. If rows changed since then, it says how
+  many and asks before discarding those changes. To keep later edits, convert the field back instead.
+- Backups also end up in DB dumps and staging copies, so drop them once you are satisfied.
 
+Which empty rows are copied into a field table: rows with data, plus the empty rows of entries whose channel
+uses the field (EE stores those too). Stray data in channels that don't use the field is copied and reported.
 
-#### Caution: ####
+## Command line
 
-This process alters the database structure and should be only handled by experienced developer. 
-Make sure that you backup the database before converting any fields.
+Use the CLI for large or `ROW_FORMAT=COMPRESSED` tables: every ADD/DROP of legacy columns rebuilds the
+shared table, and a web proxy (Cloudflare: 100s) can cut a long CP request. The CP keeps converting
+if the connection drops, but the CLI has no limit and shows progress.
 
-#### Convert Tables: ####
+```
+php system/ee/eecli.php clt:convert --to=legacy --channel=orders,purchased_items --dry-run
+php system/ee/eecli.php clt:convert --to=legacy --channel=orders,purchased_items
+php system/ee/eecli.php clt:convert --to=table  --group=product_fields
+php system/ee/eecli.php clt:convert --to=table  --fields=12,product_brand [--type=channels|categories|members] [--no-backup] [--yes]
 
-Fields within these tables can be converted:
+php system/ee/eecli.php clt:backups                       # list
+php system/ee/eecli.php clt:backups --restore=3 [--force]
+php system/ee/eecli.php clt:backups --drop=3
 
-- Channel Fields (exp_channel_data)
-- Category Fields (exp_category_fields_data)
-- Member Fields (exp_member_data)
+php system/ee/eecli.php clt:view --channel=orders --name=v_orders [--print]
+php system/ee/eecli.php clt:view --list | --refresh | --drop=v_orders
+```
 
+`--channel` and `--group` (a field group id, name or short name; a category group with `--type=categories`) pick
+every field that is not yet in the target storage. They can be combined with `--fields`.
 
-#### Convert Tables Engine Tool: ####
+In the CP, the **Tick fields of channel / field group** dropdowns above the field lists tick those fields for you.
+Picks add up; untick any you want to leave out, then Preview.
 
-This enables you to convert tables to and from MyISAM and InnoDB.
+## Reporting views
 
-See: https://docs.expressionengine.com/latest/general/converting-to-innodb.html
+`clt:view --channel=orders` (or **Reporting views** in the CP) creates `v_orders`:
+
+- `entry_id, site_id, channel_id, author_id, title, url_title, status, entry_date, edit_date, expiration_date`
+- one column per field, named after the field (`field_` is added if a name clashes with a base column)
+- for date fields, a second column `<field>_at` holding `FROM_UNIXTIME(...)`, with 0 shown as NULL
+
+Views are created with `SQL SECURITY INVOKER`, so a dump restored on another server doesn't fail on a missing
+DEFINER. Keep view names out of the `exp_` namespace. Conversions made with this add-on rebuild views
+automatically. After adding or removing fields, run `clt:view --refresh`.
+
+## Before you start
+
+- **Back up the database.** Even with verification and backups, this changes the database structure.
+- Run it on a development copy first, then work along to live.
+- On live, pick a quiet time. A value saved during the few seconds a field switches storage is caught up
+  automatically, but an edit to the same entry at that moment may not be.
+- Clear any third-party caches (CE Cache, Speedy) afterwards. EE's own caches are cleared for you.
+- If `config.php` sets `$config['legacy_channel_data'] = 'n'` (or the member/category equivalent), remove
+  that line first. The add-on refuses to move fields into legacy storage while it is set.
+
+## Tests
+
+`tests/run.php` runs the converter against a **throwaway** MariaDB/MySQL server. It recreates a database named
+`clt_test`; see the top of the file for how to start one. The suite covers:
+
+- type preservation, zeros, date and timezone columns, mediumtext
+- round trips, catch-up writes, rollback
+- the Fluid, duplicate-row and orphan guards
+- restore, members, views and the `legacy_<table>` config flag
+
+## Table engine tool
+
+Converts this site's (prefixed) tables between MyISAM and InnoDB. Other tables in the schema are not listed or
+touched. See [Converting to InnoDB](https://docs.expressionengine.com/latest/general/converting-to-innodb.html).
