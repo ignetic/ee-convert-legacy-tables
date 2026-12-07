@@ -100,7 +100,7 @@ class Convert_legacy_tables_upd {
 	 */	
 	public function update($current = '')
 	{
-		if (version_compare($current, '1.2.0', '<'))
+		if (version_compare($current, '1.3.0', '<'))
 		{
 			$this->ensure_tables();
 		}

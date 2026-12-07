@@ -29,5 +29,6 @@ return array(
 		'clt:convert' => 'Clt_command_convert',
 		'clt:backups' => 'Clt_command_backups',
 		'clt:view'    => 'Clt_command_view',
+		'clt:tidy'    => 'Clt_command_tidy',
 	),
 );

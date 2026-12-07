@@ -17,8 +17,11 @@
  */
 class Clt_converter
 {
+	use Clt_tidy;
+
 	const TO_TABLE = 'to_table';
 	const TO_LEGACY = 'to_legacy';
+	const TIDY = 'tidy';
 
 	public static $types = array(
 		'channels' => array(
@@ -242,8 +245,11 @@ class Clt_converter
 	 * Which legacy rows to copy into the field table: rows with data, plus (as EE stores
 	 * them) empty rows of entries whose channel uses the field. Categories and members:
 	 * every row that is not NULL.
+	 *
+	 * $skip_stray (channels only): copy only rows of entries that exist in channel_titles
+	 * and whose channel uses the field; stray and orphan rows stay behind (and in the backup).
 	 */
-	protected function copyCondSql($type, $field_id, array $n, array $id_col)
+	protected function copyCondSql($type, $field_id, array $n, array $id_col, $skip_stray = FALSE)
 	{
 		$has = $this->hasDataSql('d', $n['id'], $id_col['Type']);
 		if ($type !== 'channels')
@@ -251,6 +257,15 @@ class Clt_converter
 			return '(d.'.$this->q($n['id']).' IS NOT NULL)';
 		}
 		$channels = $this->channelsUsingField($field_id);
+		if ($skip_stray)
+		{
+			if ( ! $channels)
+			{
+				return '(1 = 0)';
+			}
+			return '(d.'.$this->q($n['id']).' IS NOT NULL AND d.`channel_id` IN ('.implode(',', $channels).')'
+				.' AND EXISTS (SELECT 1 FROM '.$this->t('channel_titles').' ct WHERE ct.`entry_id` = d.`entry_id`))';
+		}
 		if ( ! $channels)
 		{
 			return $has;
@@ -555,11 +570,12 @@ class Clt_converter
 	 *
 	 * @return array ok, errors[], warnings[], info[], steps[], counts
 	 */
-	public function plan($type, $field_id, $direction, $backup = TRUE)
+	public function plan($type, $field_id, $direction, $backup = TRUE, $skip_stray = FALSE)
 	{
 		$n = $this->names($type, $field_id);
 		$plan = array(
 			'type' => $type, 'field_id' => (int) $field_id, 'direction' => $direction, 'backup' => (bool) $backup,
+			'skip_stray' => $skip_stray && $type === 'channels' && $direction === self::TO_TABLE,
 			'field' => NULL, 'errors' => array(), 'warnings' => array(), 'info' => array(), 'steps' => array(),
 			'rows_to_copy' => 0, 'rebuilds' => 0,
 		);
@@ -612,21 +628,52 @@ class Clt_converter
 		}
 
 		$has = $this->hasDataSql('d', $n['id'], $legacy[$n['id']]['Type']);
-		$cond = $this->copyCondSql($plan['type'], $plan['field_id'], $n, $legacy[$n['id']]);
-		$total = (int) $this->value('SELECT COUNT(*) FROM '.$this->q($n['data']));
-		$copy = (int) $this->value('SELECT COUNT(*) FROM '.$this->q($n['data']).' d WHERE '.$cond);
-		$with_data = (int) $this->value('SELECT COUNT(*) FROM '.$this->q($n['data']).' d WHERE '.$has);
-		$null_ft = (int) $this->value('SELECT COUNT(*) FROM '.$this->q($n['data']).' d WHERE '.$has.' AND d.'.$this->q($n['ft']).' IS NULL');
+		$D = $this->q($n['data']);
+		$skip = $plan['skip_stray'];
+		$cond = $this->copyCondSql($plan['type'], $plan['field_id'], $n, $legacy[$n['id']], $skip);
+		$total = (int) $this->value("SELECT COUNT(*) FROM {$D}");
+		$copy = (int) $this->value("SELECT COUNT(*) FROM {$D} d WHERE {$cond}");
+		$with_data = (int) $this->value("SELECT COUNT(*) FROM {$D} d WHERE {$cond} AND {$has}");
+		$null_ft = (int) $this->value("SELECT COUNT(*) FROM {$D} d WHERE {$cond} AND {$has} AND d.".$this->q($n['ft']).' IS NULL');
 
 		$plan['rows_to_copy'] = $copy;
-		$plan['info'][] = "{$copy} of {$total} rows will be copied ({$with_data} with data, ".($copy - $with_data).' empty rows of entries that use the field); '.($total - $copy).' empty rows are skipped.';
-		if ($plan['type'] === 'channels')
+		if ($skip)
 		{
-			$channels = $this->channelsUsingField($plan['field_id']);
-			$other = (int) $this->value('SELECT COUNT(*) FROM '.$this->q($n['data']).' d WHERE '.$has.($channels ? ' AND d.`channel_id` NOT IN ('.implode(',', $channels).')' : ''));
-			if ($other)
+			$full = $this->copyCondSql($plan['type'], $plan['field_id'], $n, $legacy[$n['id']]);
+			$full_count = (int) $this->value("SELECT COUNT(*) FROM {$D} d WHERE {$full}");
+			$orphans = (int) $this->value("SELECT COUNT(*) FROM {$D} d WHERE {$full} AND NOT EXISTS (SELECT 1 FROM ".$this->t('channel_titles').' ct WHERE ct.`entry_id` = d.`entry_id`)');
+			$stray = $full_count - $copy - $orphans;
+			$plan['skipped_stray'] = $stray;
+			$plan['skipped_orphans'] = $orphans;
+			$plan['info'][] = "{$copy} of {$total} rows will be copied ({$with_data} with data, ".($copy - $with_data).' empty rows of entries that use the field); '.($total - $full_count).' empty rows are skipped.';
+			if ($stray)
 			{
-				$plan['warnings'][] = "{$other} rows with data belong to channels that do not use this field (stray data); they are copied too.";
+				$plan['info'][] = "{$stray} stray rows (entries whose channel does not use this field) will be skipped".($plan['backup'] ? ' (kept in the clt_ backup).' : '.');
+			}
+			if ($orphans)
+			{
+				$plan['info'][] = "{$orphans} orphan rows (no {$this->prefix}channel_titles row) will be skipped".($plan['backup'] ? ' (kept in the clt_ backup).' : '.');
+			}
+			if ( ! $this->channelsUsingField($plan['field_id']))
+			{
+				$plan['warnings'][] = 'No channel uses this field, so with skip-stray no rows are copied.';
+			}
+			if (($stray || $orphans) && ! $plan['backup'])
+			{
+				$plan['errors'][] = 'Skip-stray needs a backup: the '.($stray + $orphans).' skipped rows would otherwise be lost.';
+			}
+		}
+		else
+		{
+			$plan['info'][] = "{$copy} of {$total} rows will be copied ({$with_data} with data, ".($copy - $with_data).' empty rows of entries that use the field); '.($total - $copy).' empty rows are skipped.';
+			if ($plan['type'] === 'channels')
+			{
+				$channels = $this->channelsUsingField($plan['field_id']);
+				$other = (int) $this->value("SELECT COUNT(*) FROM {$D} d WHERE {$has}".($channels ? ' AND d.`channel_id` NOT IN ('.implode(',', $channels).')' : ''));
+				if ($other)
+				{
+					$plan['warnings'][] = "{$other} rows with data belong to channels that do not use this field (stray data); they are copied too. Use skip-stray to leave them out.";
+				}
 			}
 		}
 		foreach ($legacy as $c)
@@ -793,9 +840,9 @@ class Clt_converter
 	 *
 	 * @return array plan + log[] + backup_table
 	 */
-	public function convert($type, $field_id, $direction, $backup = TRUE)
+	public function convert($type, $field_id, $direction, $backup = TRUE, $skip_stray = FALSE)
 	{
-		$plan = $this->plan($type, $field_id, $direction, $backup);
+		$plan = $this->plan($type, $field_id, $direction, $backup, $skip_stray);
 		if ( ! $plan['ok'])
 		{
 			throw new RuntimeException(implode(' ', $plan['errors']));
@@ -813,7 +860,7 @@ class Clt_converter
 		try
 		{
 			$plan['backup_table'] = $direction === self::TO_TABLE
-				? $this->runToTable($type, $field_id, $backup)
+				? $this->runToTable($type, $field_id, $backup, $plan['skip_stray'])
 				: $this->runToLegacy($type, $field_id, $backup);
 		}
 		catch (Exception $e)
@@ -828,7 +875,7 @@ class Clt_converter
 		return $plan;
 	}
 
-	protected function runToTable($type, $field_id, $backup)
+	protected function runToTable($type, $field_id, $backup, $skip_stray = FALSE)
 	{
 		$n = $this->names($type, $field_id);
 		$D = $this->q($n['data']);
@@ -837,7 +884,7 @@ class Clt_converter
 
 		$legacy = $this->columns($n['data'], array($n['id'], $n['ft'], $n['dt']));
 		$cols = array_keys($legacy);
-		$has = $this->copyCondSql($type, $field_id, $n, $legacy[$n['id']]);
+		$has = $this->copyCondSql($type, $field_id, $n, $legacy[$n['id']], $skip_stray);
 
 		// 1. target table
 		$created = FALSE;
@@ -1102,9 +1149,15 @@ class Clt_converter
 			field_row mediumtext NULL,
 			column_defs mediumtext NULL,
 			row_count int(10) unsigned NOT NULL DEFAULT 0,
+			scope mediumtext NULL,
 			PRIMARY KEY (backup_id),
 			KEY backup_table (backup_table)
 		) ENGINE=InnoDB DEFAULT CHARSET='.$this->charset.' COLLATE='.$this->collation);
+		// 1.3.0: which channels a tidy covered (registries from 1.2.x lack the column)
+		if ( ! $this->columns($this->registryTable(), array('scope')))
+		{
+			$this->pdo->exec('ALTER TABLE '.$this->q($this->registryTable()).' ADD COLUMN scope mediumtext NULL');
+		}
 	}
 
 	/**
@@ -1123,18 +1176,18 @@ class Clt_converter
 		return $name;
 	}
 
-	protected function register($type, $field_id, $direction, $backup_table, array $column_defs)
+	protected function register($type, $field_id, $direction, $backup_table, array $column_defs, array $scope = NULL)
 	{
 		$n = $this->names($type, $field_id);
 		$field = $this->field($type, $field_id);
 		$p = self::$types[$type]['col_prefix'];
-		$count = $direction === self::TO_TABLE
-			? (int) $this->value('SELECT COUNT(*) FROM '.$this->q($backup_table))
-			: (int) $this->value('SELECT COUNT(*) FROM '.$this->q($n['table']));
+		$count = $direction === self::TO_LEGACY
+			? (int) $this->value('SELECT COUNT(*) FROM '.$this->q($n['table']))
+			: (int) $this->value('SELECT COUNT(*) FROM '.$this->q($backup_table));
 
 		$this->exec(
-			'INSERT INTO '.$this->q($this->registryTable()).' (created_at, field_group, field_id, field_name, direction, backup_table, field_row, column_defs, row_count) VALUES (NOW(), ?, ?, ?, ?, ?, ?, ?, ?)',
-			array($type, (int) $field_id, (string) $field[$p.'field_name'], $direction, $backup_table, json_encode($field), json_encode($column_defs), $count)
+			'INSERT INTO '.$this->q($this->registryTable()).' (created_at, field_group, field_id, field_name, direction, backup_table, field_row, column_defs, row_count, scope) VALUES (NOW(), ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+			array($type, (int) $field_id, (string) $field[$p.'field_name'], $direction, $backup_table, json_encode($field), json_encode($column_defs), $count, $scope === NULL ? NULL : json_encode($scope))
 		);
 	}
 
@@ -1228,6 +1281,10 @@ class Clt_converter
 			$plan['errors'][] = 'The field no longer exists.';
 			return $this->finish($plan);
 		}
+		if ($b['direction'] === self::TIDY)
+		{
+			return $this->tidyRestorePlan($b, $plan);
+		}
 
 		$legacy = $this->columns($n['data'], $cols);
 		$table_exists = $this->tableExists($n['table']);
@@ -1291,6 +1348,10 @@ class Clt_converter
 		}
 
 		$b = $plan['backup'];
+		if ($b['direction'] === self::TIDY)
+		{
+			return $this->tidyRestore($b, $plan);
+		}
 		$type = $b['field_group'];
 		$field_id = (int) $b['field_id'];
 		$n = $this->names($type, $field_id);

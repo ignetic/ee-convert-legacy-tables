@@ -12,8 +12,9 @@ Works for:
 - Category fields (`exp_category_field_data`)
 - Member fields (`exp_member_data`)
 
-Also included: **reporting views** (one row per entry, every field a named column, whatever its storage)
-and a **table engine tool** (MyISAM ⇄ InnoDB).
+Also included: **reporting views** (one row per entry, every field a named column, whatever its storage),
+a **stray data** report and tidy (rows for entries whose channel doesn't use the field), and a **table engine
+tool** (MyISAM ⇄ InnoDB).
 
 ## Why move a field
 
@@ -58,6 +59,13 @@ Backups are listed under **Backups**, with Restore and Drop for each.
 Which empty rows are copied into a field table: rows with data, plus the empty rows of entries whose channel
 uses the field (EE stores those too). Stray data in channels that don't use the field is copied and reported.
 
+**Skip stray rows** (`--skip-stray`, or the checkbox on the Channel Fields page) copies only rows of entries
+whose channel uses the field. Number columns that can't be empty hold a default `0` in every row of
+`exp_channel_data`, so without it a field used by a few channels gets a row for every entry on the site. Stray
+rows and rows with no entry in `exp_channel_titles` are left out and counted in the dry run. They stay in the
+`clt_` backup, so skip-stray requires a backup. EE never reads a field's value for an entry whose channel doesn't
+use the field. Moving to legacy storage has no such option.
+
 ## Command line
 
 Use the CLI for large or `ROW_FORMAT=COMPRESSED` tables: every ADD/DROP of legacy columns rebuilds the
@@ -67,7 +75,7 @@ if the connection drops, but the CLI has no limit and shows progress.
 ```
 php system/ee/eecli.php clt:convert --to=legacy --channel=orders,purchased_items --dry-run
 php system/ee/eecli.php clt:convert --to=legacy --channel=orders,purchased_items
-php system/ee/eecli.php clt:convert --to=table  --group=product_fields
+php system/ee/eecli.php clt:convert --to=table  --group=product_fields --skip-stray
 php system/ee/eecli.php clt:convert --to=table  --fields=12,product_brand [--type=channels|categories|members] [--no-backup] [--yes]
 
 php system/ee/eecli.php clt:backups                       # list
@@ -83,6 +91,37 @@ every field that is not yet in the target storage. They can be combined with `--
 
 In the CP, the **Tick fields of channel / field group** dropdowns above the field lists tick those fields for you.
 Picks add up; untick any you want to leave out, then Preview.
+
+## Stray data
+
+A **stray row** is a row in `exp_channel_data_field_N` for an entry whose channel doesn't use field N (directly or
+through a field group). EE never reads it. Most are leftover defaults. Sometimes the field was taken off a channel
+and the content is real, and putting the field back would show it again. **Orphan rows** belong to entries that no
+longer exist.
+
+**Stray data** in the CP (or `clt:tidy`) reports them per field and channel:
+- row count, how many hold real content (anything other than NULL, `''` or the column default), and sample values
+- Grid, File Grid, Relationship and Fluid fields, other types that keep data in other tables, and legacy columns
+  are **reported only**, never tidied
+
+Nothing is deleted until you choose it.
+- In the CP, tick (field, channel) pairs, or use **Tick empty/default-only pairs**. Orphans are a separate tick.
+  Then Preview, then confirm.
+- Every tidy first copies exactly the rows it will delete into a registered `clt_` backup. It then deletes only rows
+  that are unchanged since the copy, and checks the count.
+- **Restore** (under Backups, or `clt:backups --restore=ID`) puts the rows back by their original id. A row is
+  skipped if its entry has a row for that field again; skipped rows stay in the backup.
+
+```
+php system/ee/eecli.php clt:tidy                                    # report every field with stray rows
+php system/ee/eecli.php clt:tidy --fields=product_sample,available_date [--in-channel=advice,tips] [--empty-only]
+php system/ee/eecli.php clt:tidy --fields=product_sample --apply [--orphans | --orphans-only] [--yes]
+```
+
+`--apply` needs `--fields` or `--group`. Without `--in-channel` it tidies every channel that doesn't use the field.
+`--empty-only` leaves rows with real content alone. There is no `--no-backup`.
+
+Other add-ons can read the same report with `Clt_ee::strayReport($field_ids = NULL)`. It is read-only.
 
 ## Reporting views
 
@@ -115,6 +154,7 @@ automatically. After adding or removing fields, run `clt:view --refresh`.
 - round trips, catch-up writes, rollback
 - the Fluid, duplicate-row and orphan guards
 - restore, members, views and the `legacy_<table>` config flag
+- skip-stray, the stray report, tidy, tidy restore and 1.2.x registry compatibility
 
 ## Table engine tool
 

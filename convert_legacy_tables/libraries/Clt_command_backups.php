@@ -11,7 +11,7 @@ class Clt_command_backups extends Cli
 {
 	public $name = 'Convert Legacy Tables: backups';
 	public $signature = 'clt:backups';
-	public $description = 'List, restore or drop the clt_ backups kept by clt:convert.';
+	public $description = 'List, restore or drop the clt_ backups kept by clt:convert and clt:tidy.';
 	public $summary = 'List, restore or drop field storage backups';
 	public $usage = 'php eecli.php clt:backups [--restore=ID [--force]] [--drop=ID] [--drop-table=clt_name] [--yes]';
 
@@ -47,13 +47,17 @@ class Clt_command_backups extends Cli
 			}
 			try
 			{
-				$clt->restore((int) $id, TRUE);
+				$r = $clt->restore((int) $id, TRUE);
 				Clt_ee::views()->refresh();
 				Clt_ee::clearCaches();
 			}
 			catch (Exception $e)
 			{
 				$this->fail($e->getMessage());
+			}
+			if ( ! empty($r['left_in_backup']))
+			{
+				$this->write("{$r['left_in_backup']} rows were skipped (their entry has a row again) and stay in the backup.");
 			}
 			return 'Restored. Caches cleared.';
 		}

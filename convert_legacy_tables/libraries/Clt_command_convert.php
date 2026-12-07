@@ -14,7 +14,7 @@ class Clt_command_convert extends Cli
 	public $signature = 'clt:convert';
 	public $description = 'Move fields between legacy storage and their own tables (dry run with --dry-run).';
 	public $summary = 'Move fields between legacy storage and per-field tables';
-	public $usage = 'php eecli.php clt:convert --to=legacy|table [--type=channels|categories|members] [--fields=ID,name,...] [--channel=name,...] [--group=ID|name,...] [--dry-run] [--no-backup] [--yes]';
+	public $usage = 'php eecli.php clt:convert --to=legacy|table [--type=channels|categories|members] [--fields=ID,name,...] [--channel=name,...] [--group=ID|name,...] [--skip-stray] [--dry-run] [--no-backup] [--yes]';
 
 	public $commandOptions = array(
 		'to:'        => 'legacy (into the shared data table) or table (own table per field)',
@@ -23,6 +23,7 @@ class Clt_command_convert extends Cli
 		'channel,c:' => 'comma-separated channel names: every field of these channels that is not yet in the target storage',
 		'group,g:'   => 'comma-separated field group ids or names (category group for --type=categories): every field of these groups not yet in the target storage',
 		'site:'      => 'site id, when a channel name exists on more than one site',
+		'skip-stray' => 'with --to=table (channel fields): copy only rows of entries whose channel uses the field; stray and orphan rows stay in the clt_ backup',
 		'dry-run'    => 'show what would happen, change nothing',
 		'no-backup'  => 'do not keep a clt_ backup of the old storage',
 		'yes,y'      => 'do not ask for confirmation',
@@ -40,6 +41,16 @@ class Clt_command_convert extends Cli
 		if ( ! isset(Clt_converter::$types[$type]))
 		{
 			$this->fail('--type must be channels, categories or members.');
+		}
+
+		$skip_stray = (bool) $this->option('--skip-stray', FALSE);
+		if ($skip_stray && ($direction !== Clt_converter::TO_TABLE || $type !== 'channels'))
+		{
+			$this->fail('--skip-stray only applies to --to=table with channel fields.');
+		}
+		if ($skip_stray && $this->option('--no-backup', FALSE))
+		{
+			$this->fail('--skip-stray needs a backup (the skipped rows are kept only there); drop --no-backup.');
 		}
 
 		$clt = Clt_ee::converter();
@@ -125,13 +136,14 @@ class Clt_command_convert extends Cli
 		$stats = $clt->dataTableStats($type);
 		$this->write("Data table: ~{$stats['rows_estimate']} rows, {$stats['size_mb']} MB, {$stats['engine']} {$stats['row_format']}. Each ADD/DROP of legacy columns rebuilds it.");
 		$this->write('Backup: '.($backup ? 'yes (clt_ tables)' : 'NO'));
+		$this->write('Stray rows: '.($skip_stray ? 'skipped (kept in the backup)' : 'copied'));
 		$this->write('');
 
 		$ok_ids = array();
 		$rebuilds = 0;
 		foreach ($ids as $id)
 		{
-			$plan = Clt_ee::plan($type, $id, $direction, $backup);
+			$plan = Clt_ee::plan($type, $id, $direction, $backup, $skip_stray);
 			$f = $plan['field'];
 			$this->write(($plan['ok'] ? '[ok]   ' : '[skip] ').$id.' '.($f ? "{$f['name']} ({$f['type']})" : ''));
 			foreach ($plan['errors'] as $m)   $this->error('       error: '.$m);
@@ -161,7 +173,7 @@ class Clt_command_convert extends Cli
 			$this->write('  > '.preg_replace('/\s+/', ' ', substr($sql, 0, 300)));
 		});
 
-		$out = Clt_ee::convertMany($type, $ok_ids, $direction, $backup);
+		$out = Clt_ee::convertMany($type, $ok_ids, $direction, $backup, $skip_stray);
 		$failed = 0;
 		foreach ($out['results'] as $id => $r)
 		{

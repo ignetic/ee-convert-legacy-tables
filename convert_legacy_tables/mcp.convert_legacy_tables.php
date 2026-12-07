@@ -109,6 +109,14 @@ class Convert_legacy_tables_mcp {
 						'legacy_fields_text' => $this->field_extra,
 					),
 		);
+		if ($type === 'channels')
+		{
+			$vars['sections'][0][] = array(
+				'title' => 'skip_stray',
+				'desc' => 'skip_stray_desc',
+				'fields' => array('skip_stray' => array('type' => 'checkbox', 'choices' => array('y' => lang('skip_stray_label')))),
+			);
+		}
 		$vars['sections'][0][] = array(
 					'title' => 'ee4_fields',
 					'desc' => 'ee4_fields_desc',
@@ -146,11 +154,12 @@ class Convert_legacy_tables_mcp {
 			ee()->functions->redirect($this->type_url($type));
 		}
 
+		$skip_stray = $type === 'channels' && $this->posted_skip_stray();
 		$clt = Clt_ee::converter();
 		$plans = array();
 		foreach ($to_table as $id)
 		{
-			$plans[] = Clt_ee::plan($type, $id, Clt_converter::TO_TABLE);
+			$plans[] = Clt_ee::plan($type, $id, Clt_converter::TO_TABLE, TRUE, $skip_stray);
 		}
 		foreach ($to_legacy as $id)
 		{
@@ -170,7 +179,7 @@ class Convert_legacy_tables_mcp {
 
 		$stats = $clt->dataTableStats($type);
 		$cli = array();
-		if ($to_table) $cli[] = 'php system/ee/eecli.php clt:convert --type='.$type.' --to=table --fields='.implode(',', $to_table);
+		if ($to_table) $cli[] = 'php system/ee/eecli.php clt:convert --type='.$type.' --to=table --fields='.implode(',', $to_table).($skip_stray ? ' --skip-stray' : '');
 		if ($to_legacy) $cli[] = 'php system/ee/eecli.php clt:convert --type='.$type.' --to=legacy --fields='.implode(',', $to_legacy);
 
 		$this->create_sidebar();
@@ -185,6 +194,7 @@ class Convert_legacy_tables_mcp {
 				'rebuilds' => $rebuilds,
 				'stats' => $stats,
 				'cli' => $cli,
+				'skip_stray' => $skip_stray && $to_table,
 				'action' => ee('CP/URL', 'addons/settings/convert_legacy_tables/run/'.$type),
 				'back' => $this->type_url($type),
 			)),
@@ -199,8 +209,10 @@ class Convert_legacy_tables_mcp {
 			ee()->functions->redirect($this->type_url($type));
 		}
 
-		$backup = ee()->input->post('backup') === 'y';
-		$to_table = Clt_ee::convertMany($type, $this->posted_ids('to_table'), Clt_converter::TO_TABLE, $backup);
+		$skip_stray = $type === 'channels' && $this->posted_skip_stray();
+		// skipped stray rows are kept only in the backup
+		$backup = $skip_stray || ee()->input->post('backup') === 'y';
+		$to_table = Clt_ee::convertMany($type, $this->posted_ids('to_table'), Clt_converter::TO_TABLE, $backup, $skip_stray);
 		$to_legacy = Clt_ee::convertMany($type, $this->posted_ids('to_legacy'), Clt_converter::TO_LEGACY, $backup);
 
 		$this->create_sidebar();
@@ -248,10 +260,11 @@ class Convert_legacy_tables_mcp {
 		{
 			try
 			{
-				$clt->restore((int) $backup_id, ee()->input->post('force') === 'y');
+				$r = $clt->restore((int) $backup_id, ee()->input->post('force') === 'y');
 				Clt_ee::views()->refresh();
 				Clt_ee::clearCaches();
-				ee('CP/Alert')->makeBanner('convert-tables-ee4')->asSuccess()->withTitle(lang('restore_success'))->addToBody(lang('caches_cleared'))->defer();
+				ee('CP/Alert')->makeBanner('convert-tables-ee4')->asSuccess()->withTitle(lang('restore_success'))
+					->addToBody(lang('caches_cleared').( ! empty($r['left_in_backup']) ? ' '.sprintf(lang('restore_left_in_backup'), (int) $r['left_in_backup']) : ''))->defer();
 			}
 			catch (Exception $e)
 			{
@@ -296,6 +309,147 @@ class Convert_legacy_tables_mcp {
 			}
 		}
 		ee()->functions->redirect(ee('CP/URL', 'addons/settings/convert_legacy_tables/backups'));
+	}
+
+	// ----------------------------------------------------------------
+	// Stray data (rows for entries whose channel does not use the field)
+	// ----------------------------------------------------------------
+
+	public function stray()
+	{
+		// filters: tick_group = fields of these groups; tick_channel = stray rows in these channels
+		$picker = $this->tick_picker('channels', 'addons/settings/convert_legacy_tables/stray', TRUE);
+		$clt = Clt_ee::converter();
+		$split = function ($v) { return array_values(array_filter(array_map('trim', explode(',', (string) $v)), 'strlen')); };
+		$fields = NULL;
+		$in_channels = NULL;
+		try
+		{
+			if ($groups = $split(ee()->input->get('tick_group')))
+			{
+				$fields = $clt->groupFieldIds('channels', $groups);
+			}
+			if ($names = $split(ee()->input->get('tick_channel')))
+			{
+				$in_channels = $clt->channelIdsByName($names);
+			}
+		}
+		catch (Exception $e)
+		{
+			// unknown name in the URL: show everything
+		}
+		$report = Clt_ee::strayReport($fields);
+		if ($in_channels !== NULL)
+		{
+			foreach ($report as $id => &$r)
+			{
+				$r['pairs'] = array_filter($r['pairs'], function ($p) use ($in_channels) { return in_array($p['channel_id'], $in_channels, TRUE); });
+				if ( ! $r['pairs']) unset($report[$id]);
+			}
+			unset($r);
+		}
+		$this->create_sidebar();
+
+		return array(
+			'heading' => lang('stray_title'),
+			'body' => ee('View')->make('convert_legacy_tables:stray')->render(array(
+				'report' => $report,
+				'picker' => $picker['html'],
+				'action' => ee('CP/URL', 'addons/settings/convert_legacy_tables/stray_preview'),
+			)),
+		);
+	}
+
+	/**
+	 * pairs[] = "field_id:channel_id" or "field_id:orphans" -> field_id => [channel_ids, orphans, empty_only]
+	 */
+	private function posted_pairs()
+	{
+		$empty_only = ee()->input->post('empty_only') === 'y';
+		$items = array();
+		foreach ((array) ee()->input->post('pairs') as $pair)
+		{
+			if ( ! preg_match('/^(\d+):(\d+|orphans)$/', (string) $pair, $m))
+			{
+				continue;
+			}
+			$id = (int) $m[1];
+			if ( ! isset($items[$id]))
+			{
+				$items[$id] = array(array(), FALSE, $empty_only);
+			}
+			if ($m[2] === 'orphans')
+			{
+				$items[$id][1] = TRUE;
+			}
+			else
+			{
+				$items[$id][0][] = (int) $m[2];
+			}
+		}
+		return $items;
+	}
+
+	public function stray_preview()
+	{
+		$items = $this->posted_pairs();
+		if ( ! $items)
+		{
+			ee('CP/Alert')->makeBanner('convert-tables-ee4')->asIssue()->withTitle(lang('no_pairs_selected'))->defer();
+			ee()->functions->redirect(ee('CP/URL', 'addons/settings/convert_legacy_tables/stray'));
+		}
+		$clt = Clt_ee::converter();
+		$plans = array();
+		$rows = 0;
+		$cli = array();
+		$names = $clt->channelNames();
+		foreach ($items as $id => $o)
+		{
+			$p = $clt->tidyPlan($id, $o[0], $o[1], $o[2]);
+			$plans[] = $p;
+			if ($p['ok'])
+			{
+				$rows += $p['rows'];
+				$chs = array_map(function ($c) use ($names) { return isset($names[$c]) ? $names[$c] : $c; }, $o[0]);
+				$cli[] = 'php system/ee/eecli.php clt:tidy --fields='.$id.($chs ? ' --in-channel='.implode(',', $chs).($o[1] ? ' --orphans' : '') : ($o[1] ? ' --orphans-only' : '')).($o[2] ? ' --empty-only' : '').' --apply';
+			}
+		}
+		$this->create_sidebar();
+
+		return array(
+			'heading' => lang('stray_preview_title'),
+			'breadcrumb' => array((string) ee('CP/URL', 'addons/settings/convert_legacy_tables/stray') => lang('stray_title')),
+			'body' => ee('View')->make('convert_legacy_tables:stray_preview')->render(array(
+				'plans' => $plans,
+				'rows' => $rows,
+				'cli' => $cli,
+				'pairs' => (array) ee()->input->post('pairs'),
+				'empty_only' => ee()->input->post('empty_only') === 'y',
+				'action' => ee('CP/URL', 'addons/settings/convert_legacy_tables/stray_run'),
+				'back' => ee('CP/URL', 'addons/settings/convert_legacy_tables/stray'),
+			)),
+		);
+	}
+
+	public function stray_run()
+	{
+		if (ee()->input->server('REQUEST_METHOD') !== 'POST')
+		{
+			ee()->functions->redirect(ee('CP/URL', 'addons/settings/convert_legacy_tables/stray'));
+		}
+		$results = Clt_ee::tidyMany($this->posted_pairs());
+		$this->create_sidebar();
+
+		return array(
+			'heading' => lang('stray_results_title'),
+			'breadcrumb' => array((string) ee('CP/URL', 'addons/settings/convert_legacy_tables/stray') => lang('stray_title')),
+			'body' => ee('View')->make('convert_legacy_tables:stray_results')->render(array(
+				'results' => $results,
+				'back' => ee('CP/URL', 'addons/settings/convert_legacy_tables/stray'),
+				'backups_url' => ee('CP/URL', 'addons/settings/convert_legacy_tables/backups'),
+				'cache_url' => ee('CP/URL')->make('utilities/cache'),
+			)),
+		);
 	}
 
 	// ----------------------------------------------------------------
@@ -490,7 +644,7 @@ class Convert_legacy_tables_mcp {
 	 * "Tick fields of channel / field group" dropdowns. Picks come from the query string
 	 * (tick_channel=a,b & tick_group=1,2) and add up; returns the ticked field ids and the html.
 	 */
-	private function tick_picker($type)
+	private function tick_picker($type, $page = NULL, $show = FALSE)
 	{
 		$clt = Clt_ee::converter();
 		$split = function ($v) { return array_values(array_filter(array_map('trim', explode(',', (string) $v)), 'strlen')); };
@@ -519,7 +673,7 @@ class Convert_legacy_tables_mcp {
 			return array('ids' => $ids, 'html' => '');
 		}
 
-		$page = 'addons/settings/convert_legacy_tables'.($type === 'channels' ? '' : '/'.$type);
+		$page = $page ?: 'addons/settings/convert_legacy_tables'.($type === 'channels' ? '' : '/'.$type);
 		$url = function ($chs, $grs) use ($page) {
 			$qs = array();
 			if ($chs) $qs['tick_channel'] = implode(',', $chs);
@@ -541,13 +695,13 @@ class Convert_legacy_tables_mcp {
 		$html = '';
 		if ($channels)
 		{
-			$html .= $select(lang('tick_channel'), $channels, $sel_channels, function ($c) use ($url, $sel_channels, $sel_groups) {
+			$html .= $select(lang($show ? 'show_channel' : 'tick_channel'), $channels, $sel_channels, function ($c) use ($url, $sel_channels, $sel_groups) {
 				return $url(array_merge($sel_channels, array($c)), $sel_groups);
 			});
 		}
 		if ($groups)
 		{
-			$html .= $select(lang($type === 'categories' ? 'tick_category_group' : 'tick_field_group'), $groups, $sel_groups, function ($g) use ($url, $sel_channels, $sel_groups) {
+			$html .= $select(lang($show ? 'show_field_group' : ($type === 'categories' ? 'tick_category_group' : 'tick_field_group')), $groups, $sel_groups, function ($g) use ($url, $sel_channels, $sel_groups) {
 				return $url($sel_channels, array_merge($sel_groups, array((int) $g)));
 			});
 		}
@@ -557,7 +711,7 @@ class Convert_legacy_tables_mcp {
 			$picked = array();
 			foreach ($sel_channels as $c) $picked[] = $h($channels[$c]);
 			foreach ($sel_groups as $g) $picked[] = $h($groups[$g]);
-			$html .= '<p>'.sprintf(lang('ticked_from'), count($ids), implode(', ', $picked))
+			$html .= '<p>'.sprintf(lang($show ? 'showing_from' : 'ticked_from'), count($ids), implode(', ', $picked))
 				.' <a href="'.$h($url(array(), array())).'">'.lang('clear_ticks').'</a></p>';
 		}
 
@@ -587,6 +741,14 @@ class Convert_legacy_tables_mcp {
 		return array_values(array_unique($ids));
 	}
 
+	/**
+	 * The CP checkbox posts skip_stray[] = y; the preview form posts skip_stray = y.
+	 */
+	private function posted_skip_stray()
+	{
+		return in_array('y', (array) ee()->input->post('skip_stray'), TRUE);
+	}
+
 	private function create_sidebar()
 	{
 		$sidebar = ee('CP/Sidebar')->make();
@@ -597,6 +759,7 @@ class Convert_legacy_tables_mcp {
 		$module_list->addItem(lang('convert_category_fields'), ee('CP/URL', 'addons/settings/convert_legacy_tables/categories'));
 		$module_list->addItem(lang('convert_member_fields'), ee('CP/URL', 'addons/settings/convert_legacy_tables/members'));
 		$module_list->addItem(lang('backups_title'), ee('CP/URL', 'addons/settings/convert_legacy_tables/backups'));
+		$module_list->addItem(lang('stray_title'), ee('CP/URL', 'addons/settings/convert_legacy_tables/stray'));
 		$module_list->addItem(lang('views_title'), ee('CP/URL', 'addons/settings/convert_legacy_tables/views'));
 		$module_list->addItem(lang('convert_tables_engine'), ee('CP/URL', 'addons/settings/convert_legacy_tables/tables_engine'));
 	}

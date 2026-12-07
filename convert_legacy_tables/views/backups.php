@@ -21,7 +21,7 @@
 		<td><?= (int) $b['backup_id'] ?></td>
 		<td><?= $h($b['created_at']) ?></td>
 		<td><?= $h($b['field_group'].' #'.$b['field_id'].' '.$b['field_name']) ?></td>
-		<td><?= $b['direction'] === 'to_table' ? lang('moved_to_table') : lang('moved_to_legacy') ?></td>
+		<td><?= $b['direction'] === 'to_table' ? lang('moved_to_table') : ($b['direction'] === 'tidy' ? lang('tidied_stray') : lang('moved_to_legacy')) ?></td>
 		<td><?= (int) $b['row_count'] ?></td>
 		<td><code><?= $h($b['backup_table']) ?></code><?= $b['exists'] ? '' : ' <span style="color:#c00">('.lang('missing').')</span>' ?></td>
 		<td style="white-space:nowrap">

@@ -36,7 +36,13 @@
 		<input type="hidden" name="<?= $p['direction'] === 'to_table' ? 'to_table' : 'to_legacy' ?>[]" value="<?= (int) $p['field_id'] ?>">
 	<?php endforeach ?>
 	<p style="margin-top:1.5em">
+	<?php if ( ! empty($skip_stray)): ?>
+		<input type="hidden" name="skip_stray" value="y">
+		<input type="hidden" name="backup" value="y">
+		<label><input type="checkbox" checked disabled> <?= lang('keep_backup') ?></label> <small>(<?= lang('backup_required_skip_stray') ?>)</small><br>
+	<?php else: ?>
 		<label><input type="checkbox" name="backup" value="y" checked> <?= lang('keep_backup') ?></label><br>
+	<?php endif ?>
 		<small><?= lang('keep_backup_desc') ?></small>
 	</p>
 	<p>

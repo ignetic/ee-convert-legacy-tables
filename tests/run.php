@@ -5,6 +5,7 @@
 //   mkdir -p /tmp/clt-test/data && mariadb-install-db --no-defaults --datadir=/tmp/clt-test/data --auth-root-authentication-method=normal
 //   mariadbd --no-defaults --datadir=/tmp/clt-test/data --socket=/tmp/clt-test/m.sock --skip-networking &
 //   CLT_TEST_SOCKET=/tmp/clt-test/m.sock php tests/run.php
+require __DIR__.'/../convert_legacy_tables/libraries/Clt_tidy.php';
 require __DIR__.'/../convert_legacy_tables/libraries/Clt_converter.php';
 require __DIR__.'/../convert_legacy_tables/libraries/Clt_views.php';
 
@@ -235,6 +236,88 @@ $broken = new Clt_broken($pdo);
 $msg = throws(function () use ($broken) { $broken->convert('channels', 30, Clt_converter::TO_TABLE, TRUE); });
 ok($msg !== false && strpos($msg, 'simulated') !== false, 'convert threw');
 ok( ! $broken->tableExists('exp_channel_data_field_30') && col($pdo, 'exp_channel_data', 'field_id_30') !== null && val($pdo, 'SELECT legacy_field_data FROM exp_channel_fields WHERE field_id=30') === 'y', 'created table dropped, legacy column and flag untouched');
+
+echo "Skip stray rows (fresh fixture)\n";
+shell_exec('mariadb -S '.$sock.' -uroot < '.__DIR__.'/fixture.sql');
+$pdo = new PDO("mysql:unix_socket={$sock};dbname=clt_test;charset=utf8", 'root', '');
+$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$clt = new Clt_converter($pdo, 'exp_', 'utf8mb3', 'utf8mb3_unicode_ci');
+// orphan: channel_data row of an orders entry with no channel_titles row
+$pdo->exec("INSERT INTO exp_channel_data (entry_id, site_id, channel_id, field_id_12, field_id_13, field_id_14) VALUES (8,1,1,'orphan note',1700000777,'o')");
+// field 13 (bigint DEFAULT 0): entries 5,6,7 belong to channels not using it and hold 0
+$p = $clt->plan('channels', 13, Clt_converter::TO_TABLE, TRUE, TRUE);
+ok($p['ok'] && $p['skip_stray'] && $p['rows_to_copy'] === 3, 'skip-stray plan: 3 order rows to copy (entry 3 is NULL)');
+ok($p['skipped_stray'] === 3 && $p['skipped_orphans'] === 1, 'counts 3 stray and 1 orphan rows');
+ok((bool) preg_grep('/3 stray rows .* skipped \(kept in the clt_ backup\)/', $p['info']) && (bool) preg_grep('/1 orphan rows/', $p['info']), 'dry run says stray and orphan rows are skipped and kept in the backup');
+$p0 = $clt->plan('channels', 13, Clt_converter::TO_TABLE, TRUE);
+ok($p0['rows_to_copy'] === 7 && (bool) preg_grep('/stray data.*copied too/', $p0['warnings']), 'default still copies stray rows');
+$p = $clt->plan('channels', 13, Clt_converter::TO_TABLE, FALSE, TRUE);
+ok( ! $p['ok'] && (bool) preg_grep('/needs a backup/', $p['errors']), 'skip-stray without a backup refused');
+$p = $clt->plan('channels', 13, Clt_converter::TO_LEGACY, TRUE, TRUE);
+ok($p['skip_stray'] === false, 'skip-stray ignored for to_legacy');
+$r = $clt->convert('channels', 13, Clt_converter::TO_TABLE, TRUE, TRUE);
+ok(all($pdo, 'SELECT entry_id FROM exp_channel_data_field_13 ORDER BY entry_id') === array(array('entry_id' => '1'), array('entry_id' => '2'), array('entry_id' => '4')), 'only order entries copied (verify passed with stray rows left out)');
+ok((int) val($pdo, 'SELECT COUNT(*) FROM `'.$r['backup_table'].'`') === 7 && val($pdo, 'SELECT field_id_13 FROM `'.$r['backup_table'].'` WHERE entry_id=8') === '1700000777', 'backup holds every legacy row, stray and orphan included');
+// text field 12: stray 'j' (entry 6) and the orphan skipped, '' row of order 3 kept
+$r = $clt->convert('channels', 12, Clt_converter::TO_TABLE, TRUE, TRUE);
+ok(all($pdo, 'SELECT entry_id FROM exp_channel_data_field_12 ORDER BY entry_id') === array(array('entry_id' => '1'), array('entry_id' => '2'), array('entry_id' => '3'), array('entry_id' => '4')), "text field: stray and orphan skipped, empty '' row of a using entry kept");
+// field 30 belongs to products (group 2); orders entries 1 and 3 hold stray values
+$r = $clt->convert('channels', 30, Clt_converter::TO_TABLE, TRUE, TRUE);
+ok(all($pdo, 'SELECT entry_id FROM exp_channel_data_field_30 ORDER BY entry_id') === array(array('entry_id' => '7')), 'field of products: only the product row copied');
+
+echo "Stray-row tidy (fresh fixture)\n";
+shell_exec('mariadb -S '.$sock.' -uroot < '.__DIR__.'/fixture.sql');
+$pdo = new PDO("mysql:unix_socket={$sock};dbname=clt_test;charset=utf8", 'root', '');
+$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$clt = new Clt_converter($pdo, 'exp_', 'utf8mb3', 'utf8mb3_unicode_ci');
+// a 1.2.x registry (no scope column) with one old backup must keep working
+$pdo->exec("CREATE TABLE exp_convert_legacy_tables_backups (backup_id int(10) unsigned NOT NULL AUTO_INCREMENT, created_at datetime NOT NULL, field_group varchar(20) NOT NULL, field_id int(10) unsigned NOT NULL, field_name varchar(100) NOT NULL DEFAULT '', direction varchar(10) NOT NULL, backup_table varchar(64) NOT NULL, field_row mediumtext NULL, column_defs mediumtext NULL, row_count int(10) unsigned NOT NULL DEFAULT 0, PRIMARY KEY (backup_id), KEY backup_table (backup_table))");
+$pdo->exec("CREATE TABLE clt_20261201_000000_exp_channel_data_field_99 (entry_id int PRIMARY KEY)");
+$pdo->exec("INSERT INTO exp_convert_legacy_tables_backups (created_at, field_group, field_id, field_name, direction, backup_table, column_defs, row_count) VALUES (NOW(),'channels',12,'order_note','to_table','clt_20261201_000000_exp_channel_data_field_99','{}',0)");
+$clt->ensureRegistry();
+ok(col($pdo, 'exp_convert_legacy_tables_backups', 'scope') !== null, '1.2.x registry gains the scope column');
+$list = $clt->backups();
+ok(count($list['backups']) === 1 && $list['backups'][0]['direction'] === 'to_table' && $list['backups'][0]['exists'], '1.2.x backup still listed');
+// stray rows: field 20 (orders only, bigint DEFAULT 0), field 22 (purchased_items only, text)
+$pdo->exec("INSERT INTO exp_channel_data_field_20 (entry_id, field_id_20, field_ft_20) VALUES (5,0,'none'),(6,1701000600,'none'),(7,0,'none')");
+$pdo->exec("INSERT INTO exp_channel_data_field_22 (entry_id, field_id_22, field_ft_22) VALUES (1,'','none'),(2,'real text','none')");
+$pdo->exec("INSERT INTO exp_channel_data_field_23 (entry_id, field_id_23, field_ft_23) VALUES (1,'fluid field stray','none')");
+$pdo->exec("INSERT INTO exp_channel_fields (field_id, field_name, field_label, field_type, legacy_field_data) VALUES (25,'order_lines','Lines','grid','n')");
+$pdo->exec("CREATE TABLE exp_channel_data_field_25 (id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, entry_id int unsigned NOT NULL, field_id_25 text, field_ft_25 tinytext, KEY entry_id (entry_id))");
+$pdo->exec("INSERT INTO exp_channel_data_field_25 (entry_id, field_id_25) VALUES (5,' ')");
+$rep = $clt->strayReport();
+ok(isset($rep[20]) && $rep[20]['eligible'] && $rep[20]['pairs'][2]['rows'] === 2 && $rep[20]['pairs'][2]['real'] === 1 && $rep[20]['pairs'][3]['rows'] === 1 && $rep[20]['pairs'][3]['real'] === 0, 'report: field 20 stray rows per channel, real vs empty/default');
+ok($rep[20]['pairs']['orphans']['rows'] === 1 && $rep[20]['pairs']['orphans']['samples'] === array('1701999999'), 'report: orphan row counted separately with a sample');
+ok($rep[22]['pairs'][1]['rows'] === 2 && $rep[22]['pairs'][1]['real'] === 1 && $rep[22]['pairs'][1]['samples'] === array('real text'), "report: text field, '' counts as empty");
+ok( ! $rep[23]['eligible'] && (bool) preg_grep('/Fluid/', $rep[23]['reasons']), 'report: field used in Fluid is report only');
+ok( ! $rep[25]['eligible'] && (bool) preg_grep('/grid keeps its data/', $rep[25]['reasons']), 'report: Grid field is report only');
+ok(isset($rep[30]) && ! $rep[30]['eligible'] && $rep[30]['storage'] === 'legacy' && $rep[30]['pairs'][1]['rows'] === 2, 'report: legacy stray values reported, not tidied');
+ok( ! isset($rep[21]) && ! isset($rep[24]), 'fields without stray rows are left out');
+$ns = $clt->strayReport(array(20), FALSE, FALSE);
+ok($ns[20]['pairs'][2]['samples'] === array() && $ns[20]['pairs']['orphans']['samples'] === array() && $ns[20]['pairs'][2]['real'] === 1, 'no-samples mode: counts kept, no values');
+ok($rep[20]['pairs'][2]['site_id'] === 1 && $rep[20]['pairs']['orphans']['site_id'] === null, 'pairs carry site_id (null for orphans)');
+$p = $clt->tidyPlan(20, array(1));
+ok( ! $p['ok'] && (bool) preg_grep('/uses this field/', $p['errors']), 'tidy refuses a channel that uses the field');
+$p = $clt->tidyPlan(20, array(2, 3), FALSE, TRUE);
+ok($p['ok'] && $p['rows'] === 2 && $p['real'] === 0, 'empty-only plan picks the two default rows');
+ok(throws(function () use ($clt) { $clt->tidy(23); }) !== false && throws(function () use ($clt) { $clt->tidy(30); }) !== false, 'tidy refuses Fluid and legacy fields');
+$t1 = $clt->tidy(20, array(2, 3), FALSE, TRUE);
+ok($t1['deleted'] === 2 && all($pdo, 'SELECT entry_id FROM exp_channel_data_field_20 ORDER BY entry_id') === array(array('entry_id' => '1'), array('entry_id' => '2'), array('entry_id' => '3'), array('entry_id' => '6'), array('entry_id' => '99')), 'tidy deleted only the empty stray rows');
+$b1 = $pdo->query("SELECT * FROM exp_convert_legacy_tables_backups WHERE backup_table = ".$pdo->quote($t1['backup_table']))->fetch(PDO::FETCH_ASSOC);
+ok($b1['direction'] === 'tidy' && (int) $b1['row_count'] === 2 && json_decode($b1['scope'], TRUE)['empty_only'] === true, 'tidy backup registered with scope');
+$t2 = $clt->tidy(20, NULL, TRUE);
+ok($t2['deleted'] === 2 && (int) val($pdo, 'SELECT COUNT(*) FROM exp_channel_data_field_20') === 3, 'tidy of every stray channel plus orphans');
+$pdo->exec("INSERT INTO exp_channel_data_field_20 (entry_id, field_id_20) VALUES (5, 42)");
+$rp = $clt->restorePlan((int) $b1['backup_id']);
+ok($rp['ok'] && $rp['skipped'] === 1 && $rp['changed'] === 0, 'restore plan: entry 5 has a row again, so it is skipped');
+$clt->restore((int) $b1['backup_id']);
+ok(val($pdo, 'SELECT field_id_20 FROM exp_channel_data_field_20 WHERE entry_id=7') === '0' && val($pdo, 'SELECT field_id_20 FROM exp_channel_data_field_20 WHERE entry_id=5') === '42', 'restore put entry 7 back, left the new entry 5 row alone');
+ok((int) val($pdo, 'SELECT COUNT(*) FROM `'.$t1['backup_table'].'`') === 1 && val($pdo, 'SELECT row_count FROM exp_convert_legacy_tables_backups WHERE backup_id='.(int) $b1['backup_id']) === '1', 'skipped row stays in the backup');
+$b2 = (int) val($pdo, "SELECT backup_id FROM exp_convert_legacy_tables_backups WHERE backup_table = ".$pdo->quote($t2['backup_table']));
+$clt->restore($b2);
+ok(val($pdo, 'SELECT field_id_20 FROM exp_channel_data_field_20 WHERE entry_id=6') === '1701000600' && val($pdo, 'SELECT field_id_20 FROM exp_channel_data_field_20 WHERE entry_id=99') === '1701999999', 'restore brought back real and orphan rows');
+ok( ! $clt->tableExists($t2['backup_table']) && val($pdo, 'SELECT COUNT(*) FROM exp_convert_legacy_tables_backups WHERE backup_id='.$b2) === '0', 'fully restored backup dropped and unregistered');
+ok(val($pdo, 'SELECT COUNT(*) FROM exp_channel_data_field_20') === '7' && val($pdo, 'SELECT COUNT(DISTINCT entry_id) FROM exp_channel_data_field_20') === '7', 'no duplicate rows per entry after restores');
 
 echo "\n$pass passed, $fail failed\n";
 exit($fail ? 1 : 0);
